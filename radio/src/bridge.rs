@@ -5,6 +5,20 @@ use windows::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
 use windows::Win32::System::Memory::*;
 use windows_core::{HSTRING, Result};
 
+use gta6_common::natives::Vec3;
+pub const DRIVER: u64 = 1 << 49;
+pub const SEATED: u64 = 1 << 48;
+
+pub fn pose(pos: Vec3, driver: bool) -> u64 {
+    let pack = |v: f32| (v.round() as i16) as u16 as u64;
+    pack(pos.x) | pack(pos.y) << 16 | pack(pos.z) << 32 | SEATED | if driver { DRIVER } else { 0 }
+}
+
+pub fn coords(value: u64) -> Vec3 {
+    let unpack = |v: u64| v as i16 as f32;
+    Vec3::new(unpack(value), unpack(value >> 16), unpack(value >> 32))
+}
+
 pub const STOP: u32 = u32::MAX;
 const FRAMES: usize = 8192;
 pub const DESKTOP: f32 = 0.00001;
@@ -13,6 +27,7 @@ pub fn service(cmd: u32) -> Option<Service> {
     match cmd & 3 {
         1 => Some(Service::Spotify),
         2 => Some(Service::YouTubeMusic),
+        3 if cmd != STOP => Some(Service::Local),
         _ => None,
     }
 }
@@ -26,6 +41,10 @@ pub struct Shared {
     frames: [AtomicU64; FRAMES],
     message: AtomicU32,
     text: [AtomicU8; 2048],
+    pub vehicle: AtomicU64,
+    pub listener: AtomicU64,
+    pub updated: AtomicU64,
+    pub sync_mute: AtomicU32,
 }
 
 impl Shared {
@@ -49,7 +68,8 @@ impl Shared {
         for (dst, b) in self.text.iter().zip(value[..end].bytes().chain([0])) {
             dst.store(b, Relaxed);
         }
-        self.message.store(cmd, Release);
+        self.message
+            .store(if cmd == 0 { STOP } else { cmd }, Release);
         true
     }
 
@@ -65,10 +85,13 @@ impl Shared {
             .take_while(|b| *b != 0)
             .collect();
         self.message.store(0, Release);
-        (cmd == id).then(|| String::from_utf8_lossy(&bytes).into_owned())
+        (cmd == id || cmd == 0 && id == STOP).then(|| String::from_utf8_lossy(&bytes).into_owned())
     }
 
     pub fn push(&self, cmd: u32, pcm: &[f32]) {
+        self.push_scaled(cmd, pcm, DESKTOP);
+    }
+    pub fn push_scaled(&self, cmd: u32, pcm: &[f32], reference: f32) {
         let head = self.head.load(Relaxed);
         let mut at = if head >> 32 == u64::from(cmd) {
             head as u32
@@ -76,7 +99,7 @@ impl Shared {
             0
         };
         for pair in pcm.chunks_exact(2) {
-            let convert = |s: f32| (s * (32767.0 / DESKTOP)) as i16 as u16 as u64;
+            let convert = |s: f32| (s * (32767.0 / reference)) as i16 as u16 as u64;
             let word = convert(pair[0]) | (convert(pair[1]) << 16);
             self.frames[at as usize % FRAMES].store((u64::from(at) << 32) | word, Relaxed);
             at = at.wrapping_add(1);
@@ -242,6 +265,8 @@ mod tests {
         tx.push(10, &[0., -DESKTOP]);
         assert_eq!(rx.read(10, &mut cursor, &mut out), 2);
         assert_eq!(out, [0, -32767, 0, 0]);
+        assert!(tx.send(0, "Nearby"));
+        assert_eq!(rx.receive(0).as_deref(), Some("Nearby"));
         assert!(tx.send(9, &"я".repeat(1100)));
         assert_eq!(rx.receive(9), Some("я".repeat(1023)));
         tx.send(9, "stale");

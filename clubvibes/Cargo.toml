@@ -10,7 +10,6 @@ crate-type = ["cdylib"]
 [dependencies]
 ebur128 = "0.1"
 gta6_common = { path = "../common" }
-symphonia = { version = "0.5", default-features = false, features = ["mp3", "pcm", "wav", "ogg", "vorbis", "flac"] }
 windows = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Media_Audio",

@@ -1,6 +1,8 @@
 pub mod audio;
 pub mod ini;
 pub mod memory;
+pub mod multiplayer;
+pub mod music;
 pub mod natives;
 pub mod vicehook;
 

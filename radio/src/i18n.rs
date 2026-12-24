@@ -2,11 +2,13 @@
 pub enum Service {
     Spotify,
     YouTubeMusic,
+    Local,
 }
 
 impl Service {
     pub fn app_display(self) -> &'static str {
         match self {
+            Service::Local => "Local FM",
             Service::Spotify => "Spotify",
             Service::YouTubeMusic => "YouTube Music (LazyTune)",
         }

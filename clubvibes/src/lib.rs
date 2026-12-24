@@ -10,7 +10,7 @@ mod usb;
 
 use std::ffi::c_void;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
@@ -22,7 +22,7 @@ use crate::clubs::ClubId;
 use crate::effects::ClubEffectsState;
 use crate::player::ClubPlayer;
 
-static STOP: AtomicBool = AtomicBool::new(false);
+use gta6_common::music::STOP;
 static MODULE: OnceLock<usize> = OnceLock::new();
 static MODULE_DIR: OnceLock<PathBuf> = OnceLock::new();
 
@@ -105,7 +105,14 @@ extern "C" fn script_main() {
         && vicehook::native_exists(natives::hash::TURN_AMBIENT_EMITTER_RADIO_ON);
 
     let energy = Arc::new(SharedEnergy::new());
-    let Some(player) = ClubPlayer::spawn(energy.clone(), target, strength) else {
+    let sync = gta6_common::multiplayer::settings(&base_dir)
+        .is_some_and(|ini| ini.get_bool("ReVIvedMP", "Clubs", true));
+    let Some(player) = ClubPlayer::spawn(
+        energy.clone(),
+        target,
+        strength,
+        sync.then(|| tracks_root.clone()),
+    ) else {
         vicehook::log("ClubVibes", "audio worker unavailable");
         return;
     };
@@ -117,7 +124,9 @@ extern "C" fn script_main() {
 
     vicehook::log(
         "ClubVibes",
-        &format!("initialized (Haptics={strength}, game pulses={pad}, emitter control={replace})"),
+        &format!(
+            "initialized (Haptics={strength}, game pulses={pad}, emitter control={replace}, shared playlist={sync})"
+        ),
     );
 
     while !STOP.load(Ordering::SeqCst) {

@@ -4,6 +4,7 @@ use image::{Rgba, RgbaImage};
 
 use crate::logo;
 
+pub const LOCAL_LOGO_KEY: u64 = 0x4c4f_4341_4c46_4d01;
 pub const SPOTIFY_LOGO_KEY: u64 = 0x5350_4F54_4946_5901;
 pub const YTMUSIC_LOGO_KEY: u64 = 0x5954_4D55_5349_4302;
 
@@ -12,11 +13,31 @@ pub fn ensure_logo(folder: &Path, key: u64) {
         return;
     }
     let img = match key {
+        LOCAL_LOGO_KEY => render_local_logo(),
         SPOTIFY_LOGO_KEY => render_spotify_logo(),
         YTMUSIC_LOGO_KEY => render_ytmusic_logo(),
         _ => return,
     };
     logo::write_rgba_pool(folder, key, &img);
+}
+
+fn render_local_logo() -> RgbaImage {
+    let size = logo::SIZE;
+    RgbaImage::from_fn(size, size, |x, y| {
+        let u = (x as f32 + 0.5) / size as f32 - 0.5;
+        let v = (y as f32 + 0.5) / size as f32 - 0.5;
+        let r = u.hypot(v);
+        let a = ((0.446 - r) * size as f32).clamp(0., 1.);
+        let wave = (r - 0.17).abs() < 0.023 || (r - 0.28).abs() < 0.023;
+        let rgb = if r < 0.072 || (wave && u.abs() > v.abs() * 0.82) {
+            [255, 246, 219]
+        } else if r > 0.412 {
+            [76, 232, 220]
+        } else {
+            [((0.5 + v) * 151. + 28.) as u8, 31, 111]
+        };
+        Rgba([rgb[0], rgb[1], rgb[2], (255. * a) as u8])
+    })
 }
 
 fn render_spotify_logo() -> RgbaImage {

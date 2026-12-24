@@ -6,8 +6,11 @@ mod bridge;
 mod capture;
 mod i18n;
 mod launcher;
+mod local;
+mod peers;
 mod session;
 mod smtc;
+mod sync;
 mod worker;
 
 use std::sync::atomic::Ordering::*;
@@ -42,6 +45,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if unsafe { WaitForSingleObject(game, 0) } != WAIT_TIMEOUT {
         map.request.store(STOP, Release);
     }
+    let mut relay = std::env::current_exe()
+        .ok()
+        .and_then(|exe| gta6_common::multiplayer::settings(exe.parent()?.parent()?))
+        .and_then(|cfg| peers::Relay::host(&cfg));
     std::thread::scope(|scope| {
         let t = scope.spawn(|| unsafe {
             if CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() {
@@ -52,7 +59,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         while !t.is_finished()
             && map.request.load(Acquire) != STOP
             && unsafe { WaitForSingleObject(game, 50) } == WAIT_TIMEOUT
-        {}
+        {
+            if let Some(host) = relay.as_mut() {
+                host.poll();
+            }
+        }
         map.request.store(STOP, Release);
         let _ = t.join();
     });

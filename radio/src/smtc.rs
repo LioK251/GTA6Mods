@@ -66,6 +66,7 @@ impl SmtcController {
             };
             let id = app_id.to_string().to_ascii_lowercase();
             let matched = match service {
+                Service::Local => return None,
                 Service::Spotify => id.contains("spotify"),
                 Service::YouTubeMusic => id.contains("lazytune") || id.contains("youtubemusic"),
             };
@@ -144,6 +145,40 @@ impl SmtcController {
         }
         let _ = op.Cancel();
         false
+    }
+
+    pub fn position(&self, service: Service, playing: bool) -> Option<u64> {
+        let timeline = self.find_session(service)?.GetTimelineProperties().ok()?;
+        let duration = timeline.EndTime().ok()?.Duration / 10_000;
+        let position = timeline.Position().ok()?.Duration / 10_000;
+        let updated = timeline.LastUpdatedTime().ok()?.UniversalTime / 10_000 - 11_644_473_600_000;
+        let elapsed = gta6_common::multiplayer::utc_ms() as i64 - updated;
+        if position < 0 || duration <= 0 || !(0..=86_400_000).contains(&elapsed) {
+            return None;
+        }
+        let pos = position + if playing { elapsed } else { 0 };
+        (pos <= duration).then_some(pos as u64)
+    }
+
+    pub fn seek(&self, service: Service, ms: u64) -> bool {
+        let Some(s) = self.find_session(service) else {
+            return false;
+        };
+        let enabled = s
+            .GetPlaybackInfo()
+            .and_then(|p| p.Controls())
+            .and_then(|c| c.IsPlaybackPositionEnabled())
+            .unwrap_or(false);
+        let end = s
+            .GetTimelineProperties()
+            .and_then(|t| t.EndTime())
+            .map_or(0, |v| v.Duration / 10000);
+        enabled
+            && (ms as i64) < end
+            && s.TryChangePlaybackPositionAsync(ms as i64 * 10000)
+                .ok()
+                .and_then(wait)
+                .unwrap_or(false)
     }
 
     pub fn pause(&mut self, service: Service) -> bool {

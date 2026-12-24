@@ -62,10 +62,12 @@ impl Playback {
 
 pub fn run(map: &Shared, ini: &Ini) {
     let mut smtc = SmtcController::new();
+    let mut sync = crate::sync::RadioSync::open(ini, map);
     let mut last_launch = [None; 2];
     let mut last_selection = 0;
     let mut playback = [Playback::default(), Playback::default()];
     let mut held = [Sessions::default(), Sessions::default()];
+    let mut restore_at = [None, None];
     let mut warned = false;
     loop {
         let cmd = map.request.load(Acquire);
@@ -73,9 +75,24 @@ pub fn run(map: &Shared, ini: &Ini) {
             break;
         }
         let Some(svc) = bridge::service(cmd) else {
+            if let Some(client) = sync.as_mut() {
+                client.nearby(map, cmd, &mut smtc, &mut held, &mut restore_at);
+            }
+            for (session, deadline) in held.iter_mut().zip(&mut restore_at) {
+                restore_if_due(session, deadline);
+            }
             sleep(40);
             continue;
         };
+        if svc == i18n::Service::Local {
+            last_selection = cmd;
+            crate::local::play(map, cmd, sync.as_mut().map(|s| &mut s.peers), false, || {
+                for (session, deadline) in held.iter_mut().zip(&mut restore_at) {
+                    restore_if_due(session, deadline);
+                }
+            });
+            continue;
+        }
         let current = || map.request.load(Acquire) == cmd;
         let ru = cmd & 4 != 0;
         let slot = svc as usize;
@@ -109,7 +126,8 @@ pub fn run(map: &Shared, ini: &Ini) {
         let stop = AtomicBool::new(false);
         let source = AtomicU32::new(0);
         let signal = AtomicBool::new(false);
-        let sessions = &mut held[slot];
+        restore_at[slot] = None;
+        let [sessions, previous] = held.get_disjoint_mut([slot, 1 - slot]).unwrap();
         let mut started = false;
         let mut failed = false;
         thread::scope(|scope| {
@@ -125,6 +143,7 @@ pub fn run(map: &Shared, ini: &Ini) {
             let mut quick_scans = 0u8;
             let mut pids = pids;
             while current() && !audio.is_finished() {
+                restore_if_due(previous, &mut restore_at[1 - slot]);
                 if last_tree.elapsed() >= Duration::from_secs(1) || quick_scans > 0 {
                     pids = launcher::find_service_process_tree(svc);
                     if pids.first() != Some(&root) {
@@ -153,9 +172,15 @@ pub fn run(map: &Shared, ini: &Ini) {
                 }
                 let paused = player.manual_pause;
                 let playing = player.was_playing;
-                let info = smtc.query(svc, !paused);
+                let info = smtc.query(svc, !paused || sync.is_some());
                 if !current() {
                     break;
+                }
+                if let Some(client) = sync.as_mut() {
+                    client.update(map, cmd, svc, &info, &smtc);
+                    if !current() {
+                        break;
+                    }
                 }
                 if player.should_start(&info, signal.load(Acquire)) {
                     // A WebView can create its render process during Play, before SMTC returns.
@@ -240,7 +265,13 @@ pub fn run(map: &Shared, ini: &Ini) {
                 } else {
                     quick_scans.saturating_sub(1)
                 };
-                let waits = if quick_scans > 0 { 3 } else { 20 };
+                let waits = if quick_scans > 0 {
+                    3
+                } else if sync.is_some() {
+                    8
+                } else {
+                    20
+                };
                 for _ in 0..waits {
                     if !current() || audio.is_finished() {
                         break;
@@ -264,14 +295,14 @@ pub fn run(map: &Shared, ini: &Ini) {
                 smtc.query(svc, false).status,
                 Some(Status::Paused | Status::Stopped)
             ) {
-                *sessions = Sessions::default();
+                restore_at[slot] = Some(Instant::now() + Duration::from_millis(900));
             }
             if failed && current() {
                 player.select(false);
             }
         }
         if player.manual_pause {
-            *sessions = Sessions::default();
+            restore_at[slot] = Some(Instant::now() + Duration::from_millis(900));
         }
         if failed && current() {
             if !warned {
@@ -285,6 +316,26 @@ pub fn run(map: &Shared, ini: &Ini) {
             }
         }
     }
+}
+
+// SMTC can report Paused before the desktop renderer has drained its last buffers.
+pub fn restore_if_due(sessions: &mut Sessions, deadline: &mut Option<Instant>) {
+    if deadline.is_some_and(|at| Instant::now() >= at) {
+        *sessions = Sessions::default();
+        *deadline = None;
+    }
+}
+
+#[test]
+fn restoration_waits_for_queued_desktop_audio() {
+    let mut sessions = Sessions::default();
+    sessions.source = 123;
+    let mut deadline = Some(Instant::now() + Duration::from_secs(1));
+    restore_if_due(&mut sessions, &mut deadline);
+    assert_eq!(sessions.source, 123);
+    deadline = Some(Instant::now());
+    restore_if_due(&mut sessions, &mut deadline);
+    assert!(!sessions.managed() && deadline.is_none());
 }
 
 fn capture_loop(

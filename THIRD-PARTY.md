@@ -10,7 +10,7 @@
 | [ViceHook · 0x000NULL](https://github.com/0x000NULL/vicehook) | Runtime plugin interface and native definitions | [MIT](licenses/vicehook-MIT.txt) |
 | [LeonidaCord · itzdaimy](https://github.com/itzdaimy/LeonidaCord) | Discord integration reference | [MIT](licenses/LeonidaCord-MIT.txt) |
 
-The source for the modified components is included in the [v1.0.0 source tree](https://github.com/LioK251/GTA6Mods/tree/v1.0.0). The release includes the license texts with the binaries. The listed projects retain their own copyrights and licensing terms.
+The [v1.1.0 source tree](https://github.com/LioK251/GTA6Mods/tree/v1.1.0) and source ZIP contain the corresponding code for this release. The release includes the license texts with the binaries. The listed projects retain their own copyrights and licensing terms.
 
 ## Rust dependencies
 

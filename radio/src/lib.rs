@@ -68,21 +68,23 @@ struct Ramp {
 
 impl Ramp {
     fn apply(&mut self, stream: u32, out: &mut [i16]) {
-        const FADE: u32 = 48_000 * 150 / 1000;
+        const FADE: u32 = 48_000 * 320 / 1000;
         if self.stream != stream {
             self.stream = stream;
             self.frames = 0;
         }
-        for pair in out.chunks_exact_mut(2).take((FADE - self.frames) as usize) {
+        for pair in out.chunks_exact_mut(2) {
             if self.frames == 0 && pair.iter().all(|s| s.unsigned_abs() <= 8) {
                 pair.fill(0);
                 continue;
             }
-            let gain = self.frames as f32 / FADE as f32;
+            // Reserve 6 dB of headroom even before the new GTA voice adopts its deck volume.
+            let t = self.frames as f32 / FADE as f32;
+            let gain = 0.5 * t * t * (3.0 - 2.0 * t);
             for s in pair {
                 *s = (*s as f32 * gain) as i16;
             }
-            self.frames += 1;
+            self.frames = (self.frames + 1).min(FADE);
         }
     }
 }
@@ -91,13 +93,14 @@ impl Ramp {
 fn car_entry_ramps_from_the_first_signal_and_resets_on_reattach() {
     let mut ramp = Ramp::default();
     ramp.apply(1, &mut [0; 16000]);
-    let mut samples = [20000; 15000];
+    let mut samples = [20000; 32000];
     ramp.apply(1, &mut samples);
     assert_eq!(&samples[..2], &[0, 0]);
     assert!(samples.windows(2).all(|s| s[0] <= s[1]));
-    assert_eq!(samples[14400], 20000);
-    ramp.apply(2, &mut samples[14400..]);
-    assert_eq!(samples[14400], 0);
+    assert_eq!(samples[30720], 10000);
+    assert!(samples.iter().all(|&s| s <= 10000));
+    ramp.apply(2, &mut samples[30720..]);
+    assert_eq!(samples[30720], 0);
 }
 
 fn fill(hash: u32, stream: u32, first: bool, out: &mut [i16]) -> usize {
@@ -116,7 +119,10 @@ fn fill(hash: u32, stream: u32, first: bool, out: &mut [i16]) -> usize {
         && *cmd != 0
     {
         *refills = refills.saturating_add(u32::from(first));
-        if !gta6_common::audio::live() || map.enabled.load(Ordering::Acquire) != *cmd {
+        if !gta6_common::audio::live()
+            || map.enabled.load(Ordering::Acquire) != *cmd
+            || map.sync_mute.load(Ordering::Acquire) == *cmd
+        {
             *cursor = map.produced(*cmd);
             *ramp = Ramp::default();
             out.fill(0);
@@ -264,13 +270,14 @@ fn a_missing_station_expires_and_new_selections_take_priority() {
     );
 }
 
-fn listings(ini: &Ini) -> Vec<Listing> {
+fn listings(ini: &Ini, local: bool) -> Vec<Listing> {
     [
         ("Spotify", "Spotify", logo_gen::SPOTIFY_LOGO_KEY),
+        ("LocalFM", "Local FM", logo_gen::LOCAL_LOGO_KEY),
         ("YouTubeMusic", "YouTube Music", logo_gen::YTMUSIC_LOGO_KEY),
     ]
     .into_iter()
-    .filter(|(key, _, _)| ini.get_bool("Stations", key, true))
+    .filter(|(key, _, _)| ini.get_bool("Stations", key, local || *key != "LocalFM"))
     .map(|(_, name, logo)| Listing {
         hash: larp::name_hash(name),
         name: name.into(),
@@ -282,12 +289,22 @@ fn listings(ini: &Ini) -> Vec<Listing> {
 #[test]
 fn station_config_preserves_defaults_and_can_disable_either_or_both() {
     let names = |cfg: &str| {
-        listings(&Ini::parse(cfg))
+        listings(&Ini::parse(cfg), false)
             .into_iter()
             .map(|s| s.name)
             .collect::<Vec<_>>()
     };
     assert_eq!(names(""), ["Spotify", "YouTube Music"]);
+    assert_eq!(listings(&Ini::default(), true).len(), 3);
+    assert_eq!(
+        listings(&Ini::parse("[Stations]\nLocalFM=false"), true).len(),
+        2
+    );
+    assert_eq!(
+        names("[Stations]\nLocalFM=true\nSpotify=false\nYouTubeMusic=false"),
+        ["Local FM"]
+    );
+    assert_eq!(names("[Stations]\nLocalFM=true").len(), 3);
     assert_eq!(names("[Stations]\nSpotify = false"), ["YouTube Music"]);
     assert_eq!(names("[Stations]\nYouTubeMusic = off"), ["Spotify"]);
     assert!(names("[Stations]\nSpotify=0\nYouTubeMusic=false").is_empty());
@@ -311,7 +328,12 @@ extern "C" fn script_main() {
     let data_dir = base_dir.join("Radio");
     let logos_dir = data_dir.join("logos");
     let ini = Ini::load(&data_dir.join("Radio.ini"));
-    let stations = listings(&ini);
+    let sync_settings = gta6_common::multiplayer::settings(&base_dir);
+    let stations = listings(
+        &ini,
+        sync_settings.is_some()
+            || !gta6_common::music::scan_tracks(&data_dir.join("tracks")).is_empty(),
+    );
     if stations.is_empty() {
         vicehook::log("All custom stations disabled in Radio.ini");
         return;
@@ -324,6 +346,7 @@ extern "C" fn script_main() {
 
     let spotify_hash = larp::name_hash("Spotify");
     let ytmusic_hash = larp::name_hash("YouTube Music");
+    let local_hash = larp::name_hash("Local FM");
     let volume_db = ini.get_f32("Radio", "VolumeDb", 0.0);
     let volume_db = if volume_db.is_finite() {
         volume_db.clamp(-80., 12.)
@@ -337,9 +360,13 @@ extern "C" fn script_main() {
     };
     *HOST.lock().unwrap() = Some(host);
 
+    let multiplayer = sync_settings
+        .is_some_and(|cfg| cfg.get("ReVIvedMP", "Peers").is_some_and(|v| !v.is_empty()));
+    let seats =
+        multiplayer && gta6_common::vicehook::native_exists(natives::hash::GET_PED_IN_VEHICLE_SEAT);
     let mut radio = Radio::default();
     vicehook::log(&format!(
-        "Radio.asi initialized ({} custom stations)",
+        "Radio.asi initialized ({} custom stations, music sync requested={multiplayer}, seat lookup={seats})",
         stations.len()
     ));
     radio.show(stations, volume_db);
@@ -357,6 +384,8 @@ extern "C" fn script_main() {
     let hash_to_service = |h: u32| -> Option<Service> {
         if h == spotify_hash {
             Some(Service::Spotify)
+        } else if h == local_hash {
+            Some(Service::Local)
         } else if h == ytmusic_hash {
             Some(Service::YouTubeMusic)
         } else {
@@ -365,6 +394,7 @@ extern "C" fn script_main() {
     };
     let service_to_hash = |s: Service| -> u32 {
         match s {
+            Service::Local => local_hash,
             Service::Spotify => spotify_hash,
             Service::YouTubeMusic => ytmusic_hash,
         }
@@ -417,11 +447,38 @@ extern "C" fn script_main() {
             seated = false;
         }
         let desired = hold.resolve(active_service, observed, changing_seat, Instant::now());
+        let listener = if multiplayer && playing && desired.is_none() {
+            bridge::pose(natives::get_entity_coords(ped), false)
+        } else {
+            0
+        };
+        let vehicle = if seats
+            && playing
+            && desired.is_some()
+            && natives::does_entity_exist(last_vehicle)
+            && natives::get_is_vehicle_engine_running(last_vehicle)
+        {
+            let driver = natives::get_ped_in_vehicle_seat(last_vehicle, -1);
+            if driver.valid() && in_vehicle {
+                bridge::pose(natives::get_entity_coords(last_vehicle), driver == ped)
+            } else {
+                0
+            }
+        } else {
+            0
+        };
         let changed = active_service != desired;
         let ru = changed && natives::is_russian_language();
         let (message, dead) = {
             let mut guard = HOST.lock().unwrap();
             let Some(host) = guard.as_mut() else { break };
+            host.map.vehicle.store(vehicle, Ordering::Release);
+            host.map.listener.store(listener, Ordering::Release);
+            if multiplayer {
+                host.map
+                    .updated
+                    .store(gta6_common::multiplayer::utc_ms(), Ordering::Release);
+            }
             if changed {
                 vicehook::log(&format!(
                     "station selection {:?} -> {:?} (in vehicle={in_vehicle})",

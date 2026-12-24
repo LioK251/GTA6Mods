@@ -6,9 +6,12 @@ use crate::STOP;
 use crate::clubs::ClubId;
 use crate::haptics::{Feedback, Packet};
 use ebur128::{EbuR128, Mode};
+use gta6_common::multiplayer::utc_ms;
+use gta6_common::music::{
+    Audio, AudioResult, duration_ms, open_wasapi_render, scan_tracks, scheduled,
+};
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
@@ -21,29 +24,10 @@ use windows::Win32::System::LibraryLoader::*;
 use windows::Win32::System::Threading::*;
 use windows::core::PCWSTR;
 
-use symphonia::core::audio::SampleBuffer;
-use symphonia::core::codecs::{CODEC_TYPE_NULL, DecoderOptions};
-use symphonia::core::errors::Error as SymphoniaError;
-use symphonia::core::formats::FormatOptions;
-use symphonia::core::io::MediaSourceStream;
-use symphonia::core::meta::MetadataOptions;
-use symphonia::core::probe::Hint;
-
-use windows::Win32::Media::Audio::{
-    AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
-    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioClient, IAudioRenderClient, IMMDeviceEnumerator,
-    MMDeviceEnumerator, WAVEFORMATEX, eConsole, eRender,
-};
-use windows::Win32::System::Com::{
-    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
-};
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 
 use crate::analyzer::{BeatAnalyzer, SharedEnergy};
 
-const PLAYBACK_RATE: u32 = 48_000;
-const CHANNELS: u16 = 2;
-
-type AudioResult<T> = Result<T, Box<dyn std::error::Error>>;
 type Folder = Option<(ClubId, PathBuf)>;
 
 #[derive(Default)]
@@ -65,6 +49,7 @@ struct Job {
     energy: Arc<SharedEnergy>,
     feedback: Arc<Feedback>,
     target: f32,
+    sync: Option<PathBuf>,
 }
 
 unsafe extern "system" fn run(instance: PTP_CALLBACK_INSTANCE, data: *mut c_void) {
@@ -89,7 +74,12 @@ unsafe extern "system" fn run(instance: PTP_CALLBACK_INSTANCE, data: *mut c_void
 }
 
 impl ClubPlayer {
-    pub fn spawn(energy: Arc<SharedEnergy>, target: f32, strength: f32) -> Option<Self> {
+    pub fn spawn(
+        energy: Arc<SharedEnergy>,
+        target: f32,
+        strength: f32,
+        sync: Option<PathBuf>,
+    ) -> Option<Self> {
         let (tx, rx) = mpsc::channel();
         let mix = Arc::<Mix>::default();
         let feedback = Arc::new(Feedback::new(strength));
@@ -108,6 +98,7 @@ impl ClubPlayer {
                 energy,
                 feedback: feedback.clone(),
                 target,
+                sync,
             }));
             RUNNING.store(true, Ordering::Release);
             if TrySubmitThreadpoolCallback(Some(run), Some(data.cast()), None).is_err() {
@@ -134,9 +125,21 @@ impl ClubPlayer {
 fn worker_loop(job: &Job, pad: SyncSender<Packet>) {
     let mut cache = HashMap::new();
     let mut playlist = Vec::new();
+    let mut lengths = Vec::new();
     let mut idx = 0;
     let mut next = None;
     let mut club = 0;
+    // Warm the loudness cache on this worker while nobody is near a club.
+    let mut warmup = job
+        .sync
+        .as_ref()
+        .map(|root| {
+            crate::clubs::CLUBS
+                .iter()
+                .flat_map(|club| scan_tracks(&root.join(club.folder)))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
     while !STOP.load(Ordering::Acquire) {
         if let Some(folder) = job.rx.try_iter().last().or(next.take()) {
             job.energy.reset();
@@ -145,6 +148,12 @@ fn worker_loop(job: &Job, pad: SyncSender<Packet>) {
             if let Some((id, dir)) = folder {
                 club = id as u8;
                 playlist = scan_tracks(&dir);
+                if job.sync.is_some() {
+                    lengths = playlist
+                        .iter()
+                        .map(|p| duration_ms(p).unwrap_or(0))
+                        .collect();
+                }
             }
             idx = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -154,11 +163,28 @@ fn worker_loop(job: &Job, pad: SyncSender<Packet>) {
         }
         if playlist.is_empty() {
             job.mix.playing.store(0, Ordering::Release);
+            if let Some(path) = warmup.pop() {
+                if !cache.contains_key(&path)
+                    && let Ok(meta) = path.metadata()
+                    && let Ok(t) = meta.modified()
+                    && let Ok(level) = measure(&path, job.target, || {
+                        next = job.rx.try_recv().ok();
+                        next.is_some()
+                    })
+                {
+                    cache.insert(path, (t, meta.len(), level));
+                }
+                continue;
+            }
             next = job.rx.recv_timeout(Duration::from_millis(50)).ok();
             continue;
         }
+        let start = scheduled(&lengths, utc_ms()).map(|(index, start)| {
+            idx = index;
+            start
+        });
         let path = &playlist[idx];
-        match play(path, job, &mut cache, club, &pad) {
+        match play(path, job, &mut cache, club, &pad, start) {
             Ok(cmd) => next = cmd,
             Err(_) => {
                 job.energy.reset();
@@ -167,110 +193,15 @@ fn worker_loop(job: &Job, pad: SyncSender<Packet>) {
             }
         }
         job.energy.reset();
+        if start.is_some() {
+            continue;
+        }
         idx = (idx + 1) % playlist.len();
         if idx == 0
             && let Some(dir) = path.parent()
         {
             playlist = scan_tracks(dir);
         }
-    }
-}
-
-pub fn scan_tracks(dir: &Path) -> Vec<PathBuf> {
-    let mut files = Vec::new();
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return files;
-    };
-    for entry in rd.flatten() {
-        let p = entry.path();
-        if p.is_file()
-            && let Some(ext) = p.extension().and_then(|e| e.to_str())
-        {
-            let lower = ext.to_ascii_lowercase();
-            if matches!(lower.as_str(), "mp3" | "wav" | "ogg" | "flac") {
-                files.push(p);
-            }
-        }
-    }
-    files.sort();
-    files
-}
-
-struct Audio {
-    format: Box<dyn symphonia::core::formats::FormatReader>,
-    decoder: Box<dyn symphonia::core::codecs::Decoder>,
-    track: u32,
-    rate: u32,
-    stereo: Vec<f32>,
-}
-
-impl Audio {
-    fn open(path: &Path) -> AudioResult<Self> {
-        let mss = MediaSourceStream::new(Box::new(File::open(path)?), Default::default());
-        let mut hint = Hint::new();
-        if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-            hint.with_extension(ext);
-        }
-        let format = symphonia::default::get_probe()
-            .format(
-                &hint,
-                mss,
-                &FormatOptions::default(),
-                &MetadataOptions::default(),
-            )?
-            .format;
-        let t = format
-            .tracks()
-            .iter()
-            .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
-            .ok_or("missing track")?;
-        let rate = t.codec_params.sample_rate.unwrap_or(PLAYBACK_RATE);
-        if !(8000..=384000).contains(&rate) {
-            return Err("unsupported sample rate".into());
-        }
-        let decoder =
-            symphonia::default::get_codecs().make(&t.codec_params, &DecoderOptions::default())?;
-        Ok(Self {
-            track: t.id,
-            rate,
-            format,
-            decoder,
-            stereo: Vec::new(),
-        })
-    }
-
-    fn next(&mut self) -> AudioResult<Option<&[f32]>> {
-        while !STOP.load(Ordering::Acquire) {
-            let packet = match self.format.next_packet() {
-                Ok(p) => p,
-                Err(SymphoniaError::IoError(e))
-                    if e.kind() == std::io::ErrorKind::UnexpectedEof =>
-                {
-                    break;
-                }
-                Err(e) => return Err(e.into()),
-            };
-            if packet.track_id() != self.track {
-                continue;
-            }
-            let Ok(decoded) = self.decoder.decode(&packet) else {
-                continue;
-            };
-            let spec = *decoded.spec();
-            let channels = spec.channels.count();
-            if channels == 0 || spec.rate != self.rate {
-                return Err("invalid format".into());
-            }
-            let mut buf = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
-            buf.copy_interleaved_ref(decoded);
-            self.stereo.clear();
-            for frame in buf.samples().chunks_exact(channels) {
-                self.stereo.push(frame[0]);
-                self.stereo.push(frame[1.min(channels - 1)]);
-            }
-            return Ok(Some(&self.stereo));
-        }
-        Ok(None)
     }
 }
 
@@ -284,7 +215,7 @@ fn measure(path: &Path, target: f32, mut cancel: impl FnMut() -> bool) -> AudioR
     let mut audio = Audio::open(path)?;
     let mut meter = EbuR128::new(2, audio.rate, Mode::I | Mode::SAMPLE_PEAK)?;
     let mut frames = 0;
-    while let Some(pcm) = audio.next()? {
+    while let Some(pcm) = audio.next_pcm()? {
         if cancel() {
             return Err("interrupted".into());
         }
@@ -332,6 +263,7 @@ fn play(
     cache: &mut Cache,
     club: u8,
     pad: &SyncSender<Packet>,
+    start: Option<u64>,
 ) -> AudioResult<Option<Folder>> {
     let meta = path.metadata()?;
     let key = (meta.modified()?, meta.len());
@@ -361,10 +293,14 @@ fn play(
     let step = 1. / (rate as f32 * 0.085);
     let fade = (rate / 10).max(1);
     let mut remain = level.frames;
+    if let Some(epoch) = start {
+        remain = remain.saturating_sub(audio.join(path, epoch)?);
+    }
+    let mut joining = start.is_some();
     unsafe {
         client.Start()?;
     }
-    'song: while let Some(pcm) = audio.next()? {
+    'song: while let Some(pcm) = audio.next_pcm()? {
         if interrupt.is_none() {
             interrupt = job.rx.try_recv().ok();
         }
@@ -372,6 +308,26 @@ fn play(
             remain = remain.min(fade as u64);
         }
         let mut src = pcm;
+        if let Some(epoch) = start.filter(|_| joining) {
+            if interrupt.is_some() {
+                break;
+            }
+            // Include indexing, loudness analysis and decoder warmup in the join offset.
+            let position = utc_ms()
+                .saturating_sub(epoch)
+                .saturating_mul(u64::from(rate))
+                / 1000;
+            if position >= level.frames {
+                thread::sleep(Duration::from_millis(20));
+                break;
+            }
+            let skip = position
+                .saturating_sub(level.frames - remain)
+                .min((src.len() / 2) as u64);
+            remain -= skip;
+            src = &src[2 * skip as usize..];
+            joining = src.is_empty();
+        }
         while !src.is_empty() && !STOP.load(Ordering::Acquire) {
             if remain == 0 {
                 break 'song;
@@ -438,40 +394,21 @@ fn play(
     Ok(interrupt)
 }
 
-fn open_wasapi_render(
-    sample_rate: u32,
-) -> Result<(IAudioClient, IAudioRenderClient, u32), Box<dyn std::error::Error>> {
-    unsafe {
-        let enumerator: IMMDeviceEnumerator =
-            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-        let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?;
-        let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
-        let wfx = WAVEFORMATEX {
-            wFormatTag: 1,
-            nChannels: CHANNELS,
-            nSamplesPerSec: sample_rate,
-            nAvgBytesPerSec: sample_rate * u32::from(CHANNELS) * 2,
-            nBlockAlign: CHANNELS * 2,
-            wBitsPerSample: 16,
-            cbSize: 0,
-        };
-        client.Initialize(
-            AUDCLNT_SHAREMODE_SHARED,
-            AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-            500_000,
-            0,
-            &wfx,
-            None,
-        )?;
-        let buf_frames = client.GetBufferSize()?;
-        let render: IAudioRenderClient = client.GetService()?;
-        Ok((client, render, buf_frames))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shared_playlist_handles_late_arrivals_wrap_and_bad_files() {
+        let list = [2000, 0, 3000];
+        assert_eq!(scheduled(&list, 5500), Some((0, 5000)));
+        assert_eq!(scheduled(&list, 6999), Some((0, 5000)));
+        assert_eq!(scheduled(&list, 7000), Some((2, 7000)));
+        assert_eq!(scheduled(&list, 9999), Some((2, 7000)));
+        assert_eq!(scheduled(&list, 10000), Some((0, 10000)));
+        assert_eq!(scheduled(&[], 100), None);
+        assert_eq!(scheduled(&[0], 100), None);
+    }
+
     #[test]
     fn entering_and_leaving_are_smooth() {
         let mut env = Envelope::default();
@@ -500,6 +437,11 @@ mod tests {
             for path in scan_tracks(&root.join(club.folder)) {
                 let level = measure(&path, -21., || false)?;
                 let mut audio = Audio::open(&path)?;
+                let actual = level.frames * 1000 / u64::from(audio.rate);
+                assert!(duration_ms(&path)?.abs_diff(actual) < 100, "{path:?}");
+                let mut joined = Audio::open(&path)?;
+                let offset = joined.join(&path, utc_ms().saturating_sub(actual / 2))?;
+                assert!(offset <= level.frames && joined.next_pcm()?.is_some());
                 let mut meter = EbuR128::new(2, audio.rate, Mode::I)?;
                 let mut analyzer = BeatAnalyzer::new(audio.rate);
                 let mut bass = crate::haptics::Bass::default();
@@ -511,7 +453,7 @@ mod tests {
                 let mut buf = Vec::new();
                 let mut left = level.frames;
                 let fade = (audio.rate / 10) as f32;
-                while let Some(pcm) = audio.next()? {
+                while let Some(pcm) = audio.next_pcm()? {
                     analyzer.analyze_stereo(pcm, &shared);
                     buf.resize(pcm.len(), 0i16);
                     for (input, out) in pcm.chunks_exact(2).zip(buf.chunks_exact_mut(2)) {

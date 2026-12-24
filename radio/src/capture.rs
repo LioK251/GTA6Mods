@@ -210,6 +210,12 @@ mod tests {
                 }
             }
             client.Stop()?;
+            managed.set_gain(&pids, 0.1)?;
+            assert!((vol.GetMasterVolume()? - 0.0021).abs() < 1e-6);
+            managed.set_gain(&pids, 0.2)?;
+            assert!((vol.GetMasterVolume()? - 0.0042).abs() < 1e-6);
+            managed.suppress(&pids)?;
+            assert_eq!(vol.GetMasterVolume()?, crate::bridge::DESKTOP);
             drop(managed);
             assert!((vol.GetMasterVolume()? - 0.021).abs() < 1e-6);
             assert!(!vol.GetMute()?.as_bool());

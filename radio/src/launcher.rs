@@ -44,6 +44,7 @@ pub fn find_service_process_tree(service: Service) -> Vec<u32> {
                 .unwrap_or(entry.szExeFile.len());
             let name = String::from_utf16_lossy(&entry.szExeFile[..end]).to_ascii_lowercase();
             let matched = match service {
+                Service::Local => false,
                 Service::Spotify => name == "spotify.exe",
                 Service::YouTubeMusic => name.contains("lazytune") && name.ends_with(".exe"),
             };
@@ -90,6 +91,7 @@ pub fn find_service_process_tree(service: Service) -> Vec<u32> {
 /// Resolves executable path for Spotify Desktop or LazyTune from INI or standard locations.
 pub fn resolve_executable(service: Service, ini: &Ini) -> Option<PathBuf> {
     let key = match service {
+        Service::Local => return None,
         Service::Spotify => "SpotifyPath",
         Service::YouTubeMusic => "LazyTunePath",
     };
@@ -106,6 +108,7 @@ pub fn resolve_executable(service: Service, ini: &Ini) -> Option<PathBuf> {
     }
 
     match service {
+        Service::Local => None,
         Service::Spotify => {
             let candidates = [
                 std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("Spotify\\Spotify.exe")),
@@ -153,6 +156,7 @@ pub fn launch_background(service: Service, ini: &Ini) -> bool {
 fn launch_minimized_no_focus(exe: &Path, service: Service) -> bool {
     let exe_str = exe.as_os_str().to_string_lossy();
     let cmd_str = match service {
+        Service::Local => return false,
         Service::Spotify => format!("\"{exe_str}\" --minimized"),
         Service::YouTubeMusic => format!("\"{exe_str}\""),
     };

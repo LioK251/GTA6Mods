@@ -180,24 +180,32 @@ pub fn give_back(station: u64) {
 
 static LEVEL: AtomicU32 = AtomicU32::new((-OUTSIDE_AUDIO_GAIN).to_bits());
 
+const ENTRY_MS: u64 = 400;
 static ENTRY_END: AtomicU64 = AtomicU64::new(0);
 
 pub fn enter_vehicle() {
-    ENTRY_END.store(gta6_common::audio::now_ms() + 200, Ordering::Release);
+    ENTRY_END.store(gta6_common::audio::now_ms() + ENTRY_MS, Ordering::Release);
 }
 
 // The deck may already hold half a second of audio when the player returns.
 fn entry_db(remaining_ms: u64) -> f32 {
-    -18. * (remaining_ms.min(200) as f32 / 200.).powi(2)
+    -30. * (remaining_ms.min(ENTRY_MS) as f32 / ENTRY_MS as f32).powi(2)
 }
 
 #[test]
 fn buffered_audio_returns_to_configured_volume_without_overshoot() {
-    assert_eq!(entry_db(200), -18.);
+    assert_eq!(entry_db(ENTRY_MS), -30.);
     assert_eq!(entry_db(0), 0.);
-    for ms in 1..=200 {
+    for ms in 1..=ENTRY_MS {
         assert!(entry_db(ms) <= entry_db(ms - 1));
     }
+}
+
+fn current_db() -> f32 {
+    let remaining = ENTRY_END
+        .load(Ordering::Acquire)
+        .saturating_sub(gta6_common::audio::now_ms());
+    (level(gta6_common::audio::live()) + entry_db(remaining)).max(gta6_common::audio::SILENT)
 }
 
 fn level(live: bool) -> f32 {
@@ -210,10 +218,7 @@ fn level(live: bool) -> f32 {
 
 pub fn set_volume(station: u64, volume: f32) {
     LEVEL.store((volume - OUTSIDE_AUDIO_GAIN).to_bits(), Ordering::Relaxed);
-    write(
-        station + block::DECK + DECK_VOLUME,
-        level(gta6_common::audio::live()),
-    );
+    write(station + block::DECK + DECK_VOLUME, current_db());
 }
 
 pub fn attached(station: u64) -> bool {
@@ -265,11 +270,7 @@ fn call(deck: u64, method: usize) -> i32 {
             return original(deck);
         }
         // Mute the already queued half-second too, even if the script fiber stopped ticking.
-        let remaining = ENTRY_END
-            .load(Ordering::Acquire)
-            .saturating_sub(gta6_common::audio::now_ms());
-        let db = (level(gta6_common::audio::live()) + entry_db(remaining))
-            .max(gta6_common::audio::SILENT);
+        let db = current_db();
         if peek::<f32>(deck + DECK_VOLUME) != db {
             write(deck + DECK_VOLUME, db);
         }

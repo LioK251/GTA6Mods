@@ -3,35 +3,42 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/LioK251/GTA6Mods/releases/download/v1.0.0/GTA6Mods-1.0.0-windows-x64.zip"><strong>Download for Windows x64 ↓</strong></a>
+  <a href="https://github.com/LioK251/GTA6Mods/releases/download/v1.1.0/GTA6Mods-1.1.0-windows-x64.zip"><strong>Download for Windows x64 ↓</strong></a>
   &nbsp; · &nbsp; <a href="#installation">Installation</a>
-  &nbsp; · &nbsp; <a href="https://github.com/LioK251/GTA6Mods/releases/tag/v1.0.0">Release notes</a>
+  &nbsp; · &nbsp; <a href="https://github.com/LioK251/GTA6Mods/releases/tag/v1.1.0">Release notes</a>
   &nbsp; · &nbsp; <a href="docs/README.ru.md">По-русски</a>
 </p>
 
 # GTA6Mods
 
-Put Spotify and YouTube Music on the radio wheel, give each nightclub its own playlist, and show your current city on Discord. Each plugin works independently in offline story mode.
+Play your own station on the radio wheel, give each nightclub a playlist, and show your city on Discord. **One download covers story mode and private ReVIvedMP sessions.** Each plugin also works independently.
 
 > **Compatibility** &nbsp; Windows x64 · VODKA · [ViceHook 0.29.2](https://github.com/0x000NULL/vicehook)
 
 | Plugin | In the game | What you need |
 | :--- | :--- | :--- |
-| **[Radio](#radio)** | Two stations on the native wheel, with track titles, artists and spatial audio from the car | Spotify Desktop or [LazyTune](https://github.com/LioK251/lazytune/releases/latest) for YouTube Music |
+| **[Radio](#radio)** | Local FM, Spotify and YouTube Music on the native radio wheel | Your own files, Spotify Desktop or [LazyTune](https://github.com/LioK251/lazytune/releases/latest) for YouTube Music |
 | **[ClubVibes](#clubvibes)** | Separate playlists for NINE1NINE and THE VAULT, with beat-reactive lights and optional controller feedback | Your own MP3, WAV, OGG or FLAC files |
 | **[Discord Presence](#discord-presence)** | A single location line, such as `In Vice City` | Discord Desktop with activity sharing enabled |
+
+## Play together
+
+**[Set up a private three-player session](docs/ReVIvedMP.md)** · [MusicSync.ini](examples/MusicSync.ini)
+
+Local FM and both clubs follow a shared clock. Friends with matching files can walk up to a car or enter a club and hear the song already in progress. Desktop players require a matching track on each account. Multiplayer is experimental and activates only for the server you configure.
 
 ## Installation
 
 1. Close the game and wait for `RadioHost.exe` to exit. Back up your existing `mods` directory outside the game folder.
-2. Download **[GTA6Mods-1.0.0-windows-x64.zip](https://github.com/LioK251/GTA6Mods/releases/download/v1.0.0/GTA6Mods-1.0.0-windows-x64.zip)**. Extract it and merge the **contents of `mods`** into the `mods` folder next to `vodka.exe`.
+2. Download **[GTA6Mods-1.1.0-windows-x64.zip](https://github.com/LioK251/GTA6Mods/releases/download/v1.1.0/GTA6Mods-1.1.0-windows-x64.zip)**. Extract it and merge the **contents of `mods`** into the `mods` folder next to `vodka.exe`.
 3. Keep the plugins you want. **Always install `Radio.asi` and `Radio/RadioHost.exe` together.** Existing playlists and INI files can stay in place.
 
 ```text
 mods/
 ├── Radio.asi
 ├── Radio/
-│   └── RadioHost.exe
+│   ├── RadioHost.exe
+│   └── tracks/
 ├── ClubVibes.asi
 ├── ClubVibes/
 │   └── tracks/
@@ -44,11 +51,19 @@ The ZIP contains the plugins and helper. Install VODKA, ViceHook and the desktop
 
 ## Radio
 
+### Local FM
+
+Put MP3, WAV, FLAC or OGG Vorbis files in `mods/Radio/tracks/` and restart the game. Local FM plays them in filename order. When the folder is empty, enabling Local FM uses the tracks from NINE1NINE followed by THE VAULT. Your dedicated radio playlist takes priority as soon as it contains a supported file.
+
+### Spotify and YouTube Music
+
 Sign in to your desktop player, choose a track and get into a vehicle with the engine running. Open the radio wheel and select **Spotify** or **YouTube Music**. The helper starts automatically. With the engine running, you can walk away and hear the music fade with distance.
 
 Edit `mods/Radio/Radio.ini`. If the file is missing, copy [the example](examples/Radio.ini) there. For a portable player, set its full executable path under `[Apps]`. Blank paths use standard installation folders.
 
-**Station switches** are optional. Both stations are enabled by default. Set `Spotify = false` or `YouTubeMusic = false` under `[Stations]` to hide that station, then restart the game. Setting both to `false` also keeps RadioHost from starting. The original GTA stations stay available.
+### Station switches
+
+Set any station to `false` under `[Stations]` to hide it, then restart the game. With no settings, Spotify and YouTube Music are enabled. Local FM appears when you add radio files or join a configured multiplayer session. Set `LocalFM = true` to keep it available in story mode with your club tracks. Disabling all three skips RadioHost. The original GTA stations stay available.
 
 ```ini
 [Radio]
@@ -57,6 +72,7 @@ VolumeDb = 0.0
 [Stations]
 Spotify = true
 YouTubeMusic = true
+LocalFM = true
 
 [Apps]
 SpotifyPath =
