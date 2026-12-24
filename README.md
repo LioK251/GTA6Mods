@@ -46,18 +46,24 @@ The ZIP contains the plugins and helper. Install VODKA, ViceHook and the desktop
 
 Sign in to your desktop player, choose a track and get into a vehicle with the engine running. Open the radio wheel and select **Spotify** or **YouTube Music**. The helper starts automatically. With the engine running, you can walk away and hear the music fade with distance.
 
-For a portable player, copy [Radio.ini](examples/Radio.ini) to `mods/Radio/Radio.ini` and set the full path to its executable. Leave the other path empty to use standard installation folders.
+Edit `mods/Radio/Radio.ini`. If the file is missing, copy [the example](examples/Radio.ini) there. For a portable player, set its full executable path under `[Apps]`. Blank paths use standard installation folders.
+
+**Station switches** are optional. Both stations are enabled by default. Set `Spotify = false` or `YouTubeMusic = false` under `[Stations]` to hide that station, then restart the game. Setting both to `false` also keeps RadioHost from starting. The original GTA stations stay available.
 
 ```ini
 [Radio]
 VolumeDb = 0.0
+
+[Stations]
+Spotify = true
+YouTubeMusic = true
 
 [Apps]
 SpotifyPath =
 LazyTunePath =
 ```
 
-When you enter a car, the plugin fades in the audio. The station wheel stays audible while you browse.
+When you enter a car, the plugin fades in the audio. If you leave the engine running, the plugin keeps the selected player connected while you get back in. The station wheel stays audible while you browse.
 
 The helper uses Windows process loopback to route the selected player into GTA at 48 kHz. It temporarily lowers the player's own Windows mixer level to avoid double playback. Let the helper exit normally so it can restore that level.
 

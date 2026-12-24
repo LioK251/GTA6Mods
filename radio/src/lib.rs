@@ -14,6 +14,7 @@ use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use gta6_common::ini::Ini;
 use gta6_common::natives::{self, Handle};
@@ -180,33 +181,116 @@ extern "C" fn on_unload() {
     }
 }
 
-// ViceHook retains the selected hash after radio power-off. Allow a brief reattach.
-fn keep_station(
-    active: Option<u32>,
-    selected: u32,
-    attached: Option<std::time::Instant>,
-    now: std::time::Instant,
-) -> bool {
-    active == Some(selected) && attached.is_some_and(|t| now.duration_since(t).as_millis() < 600)
+// GTA can briefly lose the engine, station hash or stream during a seat transition.
+// Time the loss itself, not the last deck update before the player walked away.
+#[derive(Default)]
+struct StationHold {
+    missing: Option<Instant>,
+    transition: Option<Instant>,
+}
+
+impl StationHold {
+    fn resolve(
+        &mut self,
+        active: Option<Service>,
+        observed: Option<Service>,
+        changing_seat: bool,
+        now: Instant,
+    ) -> Option<Service> {
+        if active.is_none() || observed.is_some() && observed != active {
+            *self = Self::default();
+            return observed;
+        }
+        if changing_seat {
+            self.transition = Some(now);
+        }
+        if observed.is_some() {
+            self.missing = None;
+            return observed;
+        }
+        let since = *self.missing.get_or_insert(now);
+        if now.duration_since(since) < Duration::from_millis(600)
+            || self
+                .transition
+                .is_some_and(|t| now.duration_since(t) < Duration::from_secs(2))
+        {
+            return active;
+        }
+        None
+    }
 }
 
 #[test]
-fn a_detached_station_expires_without_starting_a_different_one() {
-    let t = std::time::Instant::now();
-    assert!(!keep_station(None, 1, None, t));
-    assert!(keep_station(
-        Some(1),
-        1,
-        Some(t),
-        t + std::time::Duration::from_millis(599)
-    ));
-    assert!(!keep_station(Some(1), 2, Some(t), t));
-    assert!(!keep_station(
-        Some(1),
-        1,
-        Some(t),
-        t + std::time::Duration::from_millis(600)
-    ));
+fn returning_to_a_running_car_preserves_the_capture_command() {
+    let t = Instant::now();
+    let yt = Some(Service::YouTubeMusic);
+    let mut hold = StationHold::default();
+    for (ms, observed, transition) in [
+        (0, yt, false),
+        (500, None, true),
+        (1200, yt, false),
+        (30000, yt, false),
+        (31000, None, true),
+        (32000, None, false),
+        (32900, yt, false),
+    ] {
+        assert_eq!(
+            hold.resolve(yt, observed, transition, t + Duration::from_millis(ms)),
+            yt
+        );
+    }
+}
+
+#[test]
+fn a_missing_station_expires_and_new_selections_take_priority() {
+    let t = Instant::now();
+    let yt = Some(Service::YouTubeMusic);
+    let spotify = Some(Service::Spotify);
+    let mut hold = StationHold::default();
+    assert_eq!(hold.resolve(None, None, true, t), None);
+    assert_eq!(hold.resolve(yt, None, false, t), yt);
+    assert_eq!(
+        hold.resolve(yt, None, false, t + Duration::from_millis(600)),
+        None
+    );
+    assert_eq!(hold.resolve(yt, None, true, t + Duration::from_secs(1)), yt);
+    assert_eq!(
+        hold.resolve(yt, None, false, t + Duration::from_secs(3)),
+        None
+    );
+    assert_eq!(
+        hold.resolve(yt, spotify, true, t + Duration::from_secs(4)),
+        spotify
+    );
+}
+
+fn listings(ini: &Ini) -> Vec<Listing> {
+    [
+        ("Spotify", "Spotify", logo_gen::SPOTIFY_LOGO_KEY),
+        ("YouTubeMusic", "YouTube Music", logo_gen::YTMUSIC_LOGO_KEY),
+    ]
+    .into_iter()
+    .filter(|(key, _, _)| ini.get_bool("Stations", key, true))
+    .map(|(_, name, logo)| Listing {
+        hash: larp::name_hash(name),
+        name: name.into(),
+        logo: Some(logo),
+    })
+    .collect()
+}
+
+#[test]
+fn station_config_preserves_defaults_and_can_disable_either_or_both() {
+    let names = |cfg: &str| {
+        listings(&Ini::parse(cfg))
+            .into_iter()
+            .map(|s| s.name)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(""), ["Spotify", "YouTube Music"]);
+    assert_eq!(names("[Stations]\nSpotify = false"), ["YouTube Music"]);
+    assert_eq!(names("[Stations]\nYouTubeMusic = off"), ["Spotify"]);
+    assert!(names("[Stations]\nSpotify=0\nYouTubeMusic=false").is_empty());
 }
 
 extern "C" fn script_main() {
@@ -227,7 +311,16 @@ extern "C" fn script_main() {
     let data_dir = base_dir.join("Radio");
     let logos_dir = data_dir.join("logos");
     let ini = Ini::load(&data_dir.join("Radio.ini"));
-    logo_gen::ensure_logos(&logos_dir);
+    let stations = listings(&ini);
+    if stations.is_empty() {
+        vicehook::log("All custom stations disabled in Radio.ini");
+        return;
+    }
+    for station in &stations {
+        if let Some(key) = station.logo {
+            logo_gen::ensure_logo(&logos_dir, key);
+        }
+    }
 
     let spotify_hash = larp::name_hash("Spotify");
     let ytmusic_hash = larp::name_hash("YouTube Music");
@@ -245,25 +338,15 @@ extern "C" fn script_main() {
     *HOST.lock().unwrap() = Some(host);
 
     let mut radio = Radio::default();
-    radio.show(
-        vec![
-            Listing {
-                hash: spotify_hash,
-                name: "Spotify".into(),
-                logo: Some(logo_gen::SPOTIFY_LOGO_KEY),
-            },
-            Listing {
-                hash: ytmusic_hash,
-                name: "YouTube Music".into(),
-                logo: Some(logo_gen::YTMUSIC_LOGO_KEY),
-            },
-        ],
-        volume_db,
-    );
+    vicehook::log(&format!(
+        "Radio.asi initialized ({} custom stations)",
+        stations.len()
+    ));
+    radio.show(stations, volume_db);
 
     let mut active_service: Option<Service> = None;
     let mut clock = gta6_common::audio::GameClock::default();
-    let mut last_attached = None;
+    let mut hold = StationHold::default();
     let mut seated = false;
     let mut last_vehicle: Handle = Handle::default();
     let mut last_track = String::new();
@@ -287,8 +370,6 @@ extern "C" fn script_main() {
         }
     };
 
-    vicehook::log("Radio.asi initialized (Spotify & YouTube Music — native wheel + async worker)");
-
     while !STOP.load(Ordering::SeqCst) {
         if !radio.settled() {
             radio.settle();
@@ -302,7 +383,8 @@ extern "C" fn script_main() {
         let in_world = !natives::is_loading() && natives::does_entity_exist(ped);
         let playing = clock.radio(in_world) && !natives::is_cutscene_playing();
         let in_vehicle = playing && natives::is_ped_in_any_vehicle(ped);
-        let desired = if !playing {
+        let changing_seat = playing && in_vehicle != seated;
+        let observed = if !playing {
             active_service
         } else if in_vehicle {
             let veh = natives::get_vehicle_ped_is_using(ped);
@@ -315,19 +397,7 @@ extern "C" fn script_main() {
                 if natives::get_is_vehicle_engine_running(veh) {
                     radio
                         .tuned()
-                        .filter(|&hash| {
-                            let now = std::time::Instant::now();
-                            if radio.attached(hash) {
-                                last_attached = Some(now);
-                                return true;
-                            }
-                            keep_station(
-                                active_service.map(service_to_hash),
-                                hash,
-                                last_attached,
-                                now,
-                            )
-                        })
+                        .filter(|&hash| radio.attached(hash))
                         .and_then(hash_to_service)
                 } else {
                     None
@@ -346,12 +416,17 @@ extern "C" fn script_main() {
         if playing && !in_vehicle {
             seated = false;
         }
+        let desired = hold.resolve(active_service, observed, changing_seat, Instant::now());
         let changed = active_service != desired;
         let ru = changed && natives::is_russian_language();
         let (message, dead) = {
             let mut guard = HOST.lock().unwrap();
             let Some(host) = guard.as_mut() else { break };
             if changed {
+                vicehook::log(&format!(
+                    "station selection {:?} -> {:?} (in vehicle={in_vehicle})",
+                    active_service, desired
+                ));
                 active_service = desired;
                 last_track.clear();
                 host.hash = desired.map(service_to_hash).unwrap_or(0);

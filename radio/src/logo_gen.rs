@@ -7,16 +7,16 @@ use crate::logo;
 pub const SPOTIFY_LOGO_KEY: u64 = 0x5350_4F54_4946_5901;
 pub const YTMUSIC_LOGO_KEY: u64 = 0x5954_4D55_5349_4302;
 
-/// Generates Spotify and YouTube Music 256x256 wheel logos (.ttpf pools) if missing.
-pub fn ensure_logos(folder: &Path) {
-    if !logo::has_pool(folder, SPOTIFY_LOGO_KEY) {
-        let img = render_spotify_logo();
-        logo::write_rgba_pool(folder, SPOTIFY_LOGO_KEY, &img);
+pub fn ensure_logo(folder: &Path, key: u64) {
+    if logo::has_pool(folder, key) {
+        return;
     }
-    if !logo::has_pool(folder, YTMUSIC_LOGO_KEY) {
-        let img = render_ytmusic_logo();
-        logo::write_rgba_pool(folder, YTMUSIC_LOGO_KEY, &img);
-    }
+    let img = match key {
+        SPOTIFY_LOGO_KEY => render_spotify_logo(),
+        YTMUSIC_LOGO_KEY => render_ytmusic_logo(),
+        _ => return,
+    };
+    logo::write_rgba_pool(folder, key, &img);
 }
 
 fn render_spotify_logo() -> RgbaImage {

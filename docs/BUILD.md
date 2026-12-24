@@ -19,7 +19,7 @@ cargo test --release --workspace --locked
 
 ## Additional checks
 
-The default test run skips tests that require local audio hardware or a populated music library. The release run included the isolated WASAPI test and the club library test. It passed 45 tests. These include irregular packet sizes, split writes at the ring boundary, vehicle entry fades, station wheel timing and selection with multiple USB controllers. The USB endpoint probe was excluded because no compatible four-channel device was available.
+The default test run skips tests that require local audio hardware or a populated music library. The release run included the isolated WASAPI test and the club library test. It passed 48 tests. These cover station switches, re-entry with the engine running, delayed playback status, irregular packet sizes, split writes at the ring boundary, vehicle entry fades, station wheel timing and selection with multiple USB controllers. The USB endpoint probe was excluded because no compatible four-channel device was available.
 
 ```powershell
 cargo test --release --workspace --locked -- --include-ignored --skip probe_usb_properties --test-threads=1

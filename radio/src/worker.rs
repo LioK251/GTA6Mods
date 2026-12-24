@@ -32,12 +32,15 @@ impl Playback {
         self.requested = None;
     }
 
-    fn should_start(&mut self, info: &TrackInfo) -> bool {
+    fn should_start(&mut self, info: &TrackInfo, signal: bool) -> bool {
+        // SMTC can report a stale Playing state while a previous Pause is still settling.
+        if signal {
+            self.was_playing = true;
+            self.attempts_left = 0;
+        }
         match info.status {
             Some(Status::Playing) => {
-                self.was_playing = true;
                 self.manual_pause = false;
-                self.attempts_left = 0;
             }
             Some(Status::Paused) if self.was_playing => self.manual_pause = true,
             Some(Status::Paused | Status::Stopped | Status::Opened)
@@ -105,13 +108,14 @@ pub fn run(map: &Shared, ini: &Ini) {
         };
         let stop = AtomicBool::new(false);
         let source = AtomicU32::new(0);
+        let signal = AtomicBool::new(false);
         let sessions = &mut held[slot];
         let mut started = false;
         let mut failed = false;
         thread::scope(|scope| {
             let audio = scope.spawn(|| unsafe {
                 CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
-                let result = capture_loop(map, cmd, &source, &stop);
+                let result = capture_loop(map, cmd, &source, &stop, &signal);
                 CoUninitialize();
                 result
             });
@@ -153,7 +157,7 @@ pub fn run(map: &Shared, ini: &Ini) {
                 if !current() {
                     break;
                 }
-                if player.should_start(&info) {
+                if player.should_start(&info, signal.load(Acquire)) {
                     // A WebView can create its render process during Play, before SMTC returns.
                     map.enabled.store(0, Release);
                     source.store(0, Release);
@@ -249,11 +253,10 @@ pub fn run(map: &Shared, ini: &Ini) {
             failed |= !matches!(audio.join(), Ok(Ok(())));
             map.ready.store(0, Release);
         });
-        let next = map.request.load(Acquire);
         // Restoring a still-playing session would mix the old station over the new one.
         if !player.manual_pause
-            && (sessions.managed() || started || player.was_playing)
-            && (failed || bridge::service(next) != Some(svc))
+            && (sessions.managed() || started || player.was_playing || signal.load(Acquire))
+            && (failed && current() || bridge::service(map.request.load(Acquire)) != Some(svc))
             && smtc.pause(svc)
         {
             sleep(100);
@@ -289,6 +292,7 @@ fn capture_loop(
     cmd: u32,
     source: &AtomicU32,
     stop: &AtomicBool,
+    signal: &AtomicBool,
 ) -> windows_core::Result<()> {
     let current = || map.request.load(Acquire) == cmd && !stop.load(Acquire);
     while current() {
@@ -301,8 +305,12 @@ fn capture_loop(
         map.ready.store(cmd, Release);
         while current() && source.load(Acquire) == pid {
             cap.drain(|samples| {
-                if source.load(Acquire) == pid {
-                    forward(map, cmd, samples);
+                if source.load(Acquire) == pid
+                    && forward(map, cmd, samples)
+                    && !signal.load(Relaxed)
+                    && samples.iter().any(|s| s.abs() > DESKTOP * 9. / 32767.)
+                {
+                    signal.store(true, Release);
                 }
             })?;
             sleep(4);
@@ -312,11 +320,13 @@ fn capture_loop(
     Ok(())
 }
 
-pub fn forward(map: &Shared, cmd: u32, samples: &[f32]) {
+pub fn forward(map: &Shared, cmd: u32, samples: &[f32]) -> bool {
     // Never amplify an unattenuated packet during mixer ramps or endpoint changes.
     if map.enabled.load(Acquire) == cmd && samples.iter().all(|s| s.abs() <= DESKTOP * 1.25) {
         map.push(cmd, samples);
+        return true;
     }
+    false
 }
 
 #[cfg(test)]
@@ -337,21 +347,24 @@ mod tests {
         player.select(false);
         let paused = info(Status::Paused);
         assert!(!paused.has_track());
-        assert!(!player.should_start(&TrackInfo::default()));
-        assert!(!player.should_start(&TrackInfo {
-            can_play: false,
-            ..info(Status::Paused)
-        }));
-        assert!(!player.should_start(&info(Status::Changing)));
-        assert!(player.should_start(&paused));
+        assert!(!player.should_start(&TrackInfo::default(), false));
+        assert!(!player.should_start(
+            &TrackInfo {
+                can_play: false,
+                ..info(Status::Paused)
+            },
+            false
+        ));
+        assert!(!player.should_start(&info(Status::Changing), false));
+        assert!(player.should_start(&paused, false));
         assert!(
-            player.should_start(&paused),
+            player.should_start(&paused, false),
             "the first TryPlayAsync returned false"
         );
-        assert!(player.should_start(&paused));
-        assert!(!player.should_start(&paused));
+        assert!(player.should_start(&paused, false));
+        assert!(!player.should_start(&paused, false));
         player.select(false);
-        assert!(player.should_start(&paused));
+        assert!(player.should_start(&paused, false));
     }
 
     #[test]
@@ -359,30 +372,42 @@ mod tests {
         let mut p = Playback::default();
         p.select(false);
         let paused = info(Status::Paused);
-        assert!(p.should_start(&paused));
+        assert!(p.should_start(&paused, false));
         p.requested = Some(Instant::now());
-        assert!(!p.should_start(&paused));
+        assert!(!p.should_start(&paused, false));
         p.requested = Some(Instant::now() - Duration::from_secs(2));
-        assert!(p.should_start(&paused));
-        assert!(!p.should_start(&info(Status::Playing)));
-        assert!(!p.should_start(&paused));
+        assert!(p.should_start(&paused, false));
+        assert!(!p.should_start(&info(Status::Playing), true));
+        assert!(!p.should_start(&paused, false));
+    }
+
+    #[test]
+    fn delayed_pause_after_silent_reentry_is_not_a_manual_pause() {
+        let mut player = Playback::default();
+        player.select(false);
+        assert!(!player.should_start(&info(Status::Playing), false));
+        assert!(player.should_start(&info(Status::Paused), false));
+        assert!(!player.manual_pause);
+        assert!(!player.should_start(&info(Status::Playing), true));
+        assert!(!player.should_start(&info(Status::Paused), true));
+        assert!(player.manual_pause);
     }
 
     #[test]
     fn no_repeated_play_after_manual_pause() {
         let mut player = Playback::default();
         player.select(false);
-        assert!(player.should_start(&info(Status::Paused)));
-        assert!(!player.should_start(&info(Status::Playing)));
-        assert!(!player.should_start(&info(Status::Changing)));
+        assert!(player.should_start(&info(Status::Paused), false));
+        assert!(!player.should_start(&info(Status::Playing), true));
+        assert!(!player.should_start(&info(Status::Changing), false));
         assert!(!player.manual_pause);
-        assert!(!player.should_start(&info(Status::Paused)));
+        assert!(!player.should_start(&info(Status::Paused), false));
         assert!(player.manual_pause);
         player.select(false);
-        assert!(!player.should_start(&info(Status::Paused)));
+        assert!(!player.should_start(&info(Status::Paused), false));
         player.select(true);
-        assert!(player.should_start(&info(Status::Paused)));
-        assert!(!player.should_start(&info(Status::Playing)));
+        assert!(player.should_start(&info(Status::Paused), false));
+        assert!(!player.should_start(&info(Status::Playing), true));
         assert!(!player.manual_pause);
     }
 
