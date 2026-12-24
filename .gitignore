@@ -1,0 +1,15 @@
+/backups/
+/target/
+/dist/
+/.*-work/
+/mods/
+*.pdb
+*.exe
+*.dll
+*.asi
+*.log
+*.mp3
+*.flac
+*.wav
+*.ogg
+.env
